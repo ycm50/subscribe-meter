@@ -7,6 +7,7 @@ import com.ycm50.subscribemeter.appGraph
 import com.ycm50.subscribemeter.core.ProviderSnapshot
 import com.ycm50.subscribemeter.data.AppConfig
 import com.ycm50.subscribemeter.data.ProviderConfig
+import com.ycm50.subscribemeter.data.ProviderType
 import com.ycm50.subscribemeter.providers.OpenDesignDeviceAuth
 import com.ycm50.subscribemeter.providers.OpenDesignProvider
 import com.ycm50.subscribemeter.repo.RefreshOutcome
@@ -149,14 +150,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * 发起 Vela 设备授权:拿到验证码与激活链接后开轮询,授权在浏览器完成。
-     * 只有 (1) 服务端真的返回了 controlKey、(2) 用该 key 打 workspaces/current 成功,
-     * 两个条件都满足才会写入密钥并显示「已登录」。
+     *
+     * 三个条件全满足才算「已登录」,缺一个都会按失败处理:
+     *  (1) 服务端真的返回了 controlKey(不是 JSON null);
+     *  (2) 用该 key 打 workspaces/current 成功(说明 key 当场可用);
+     *  (3) 调通官方登录的收尾步骤 /complete(把设备授权从 approved 收尾为 completed)。
+     * (3) 是长期有效的关键:不做的话授权停在 approved,会话过期后 controlKey 一起失效。
      */
     fun startOpenDesignLogin(providerId: String) {
         loginJob?.cancel()
         loginJob = viewModelScope.launch {
             _login.value = LoginState(status = LoginStatus.STARTING)
-            val device = runCatching { OpenDesignDeviceAuth.create(graph.network, "android") }
+            val device = runCatching { OpenDesignDeviceAuth.create(graph.network, deviceHostLabel()) }
                 .getOrElse { error ->
                     _login.value = LoginState(status = LoginStatus.FAILED, message = "申请授权码失败:" + (error.message ?: "未知错误"))
                     return@launch
@@ -174,7 +179,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 when (val polled = OpenDesignDeviceAuth.poll(graph.network, device.deviceId, device.deviceSecret)) {
                     OpenDesignDeviceAuth.PollResult.Pending -> Unit
                     is OpenDesignDeviceAuth.PollResult.Approved -> {
-                        // 拿到 key 不等于可用:再打一次 workspaces/current 验证,验过才写盘。
+                        // 拿到 key 不等于可用:先打一次 workspaces/current 验证。
                         val verified = OpenDesignProvider.verify(graph.network, polled.controlKey)
                         if (verified == null) {
                             _login.value = LoginState(
@@ -185,13 +190,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                             return@launch
                         }
-                        graph.config.setSecret(providerId, polled.controlKey)
-                        if (graph.config.config().providers.any { it.id == providerId && it.workspaceId.isBlank() }) {
-                            graph.config.config().providers.firstOrNull { it.id == providerId }?.let { provider ->
-                                graph.config.upsert(provider.copy(workspaceId = verified.first))
-                            }
-                            _state.value = _state.value.copy(config = graph.config.config())
+                        // 官方登录的最后一步:向服务端确认「凭据已落地」(/complete)。
+                        // 漏掉它,设备授权停在 approved,会话 expiresAt(约 10 分钟)一过
+                        // controlKey 就被一起作废 —— 之前「登录态活不久」的根因。
+                        if (!OpenDesignDeviceAuth.complete(graph.network, device.deviceId, device.deviceSecret)) {
+                            _login.value = LoginState(
+                                status = LoginStatus.FAILED,
+                                userCode = device.userCode,
+                                activationUrl = device.activationUrl,
+                                message = "登录确认失败(/complete 未通过),请重试",
+                            )
+                            return@launch
                         }
+                        // 这次设备授权已经走完,清掉本地句柄:之后不会再有 /cancel 打到它身上。
+                        loginDevice = null
+                        // 两步都过了才落地:controlKey 进保险箱,controlKeyId(吊销身份)进配置。
+                        graph.config.setSecret(providerId, polled.controlKey)
+                        // 注意:新建额度源时用户往往先点登录再点保存,这时配置里还没有这条 ——
+                        // 需要自己补一条同 id 的记录,否则 workspaceId / controlKeyId 会静默丢掉
+                        // (用户之后点保存会用同一个 id upsert 覆盖成他填的字段)。
+                        val existing = graph.config.config().providers.firstOrNull { it.id == providerId }
+                            ?: ProviderConfig(id = providerId, type = ProviderType.OPENDESIGN.id, name = "OpenDesign Cloud")
+                        val next = existing.copy(
+                            workspaceId = if (existing.workspaceId.isBlank()) verified.first else existing.workspaceId,
+                            openDesignControlKeyId = polled.controlKeyId,
+                        )
+                        if (next != existing) graph.config.upsert(next)
+                        _state.value = _state.value.copy(config = graph.config.config())
                         _login.value = LoginState(
                             status = LoginStatus.SUCCEEDED,
                             userCode = device.userCode,
@@ -211,6 +236,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _login.value = LoginState(status = LoginStatus.FAILED, message = "授权超时,请重新发起登录")
         }
+    }
+
+    /** 设备授权里上报的 host:和官方 CLI 一样用真实设备名,不再固定成 "android"。 */
+    private fun deviceHostLabel(): String {
+        val model = android.os.Build.MODEL.orEmpty().trim()
+        return if (model.isEmpty()) "android" else "android-" + model.replace(' ', '-')
     }
 
     /** 取消登录(同时通知服务端取消,避免留下悬挂设备)。 */

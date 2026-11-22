@@ -1,6 +1,7 @@
 package com.ycm50.subscribemeter.providers
 
 import com.ycm50.subscribemeter.net.NetworkClient
+import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -10,7 +11,7 @@ import kotlinx.serialization.json.putJsonObject
 /**
  * OpenDesign(Vela)设备码授权登录:与官方 vela login 同一条协议。
  *
- * 实测协议(2026-11-22 对着 amr-api.open-design.ai 核对):
+ * 实测协议(2026-12-08 用官方 vela 0.1.13 抓包核对):
  *  1) POST /api/v1/cli/device-authorizations
  *       { capabilities: { completionReceipt: true }, cliVersion, host, profile }
  *     -> 201 { deviceId, userCode, deviceSecret, activationUrl, expiresAt, pollIntervalSeconds }
@@ -18,8 +19,14 @@ import kotlinx.serialization.json.putJsonObject
  *  3) POST /api/v1/cli/device-authorizations/{deviceId}/token
  *       { claimRegistrationInvite: true, deviceSecret }
  *     -> 200 { status: "pending", controlKey: null } 继续等
- *        { status: "approved", controlKey: "vela_ctrl_...", user: { email } } 完成
- *  4) 取消:POST /api/v1/cli/device-authorizations/{deviceId}/cancel { deviceSecret }
+ *        { status: "approved", controlKey: "vela_ctrl_...", controlKeyId, runtimeKey, user }
+ *  4) POST /api/v1/cli/device-authorizations/{deviceId}/complete { deviceSecret }
+ *     -> 200 收尾:服务端把这次设备授权从 approved 变成 completed,登录才算真正落地。
+ *        官方 CLI 在拿到 controlKey 后必做这一步(内部步骤名 complete_receipt,
+ *        失败信息是 confirm saved credentials),
+ *        不做的话设备授权一直停在 approved,等 expiresAt(实测 10 分钟)一过,
+ *        换来的 controlKey 跟着失效 —— 这就是「登录后没多久就报登录态失效」的根因。
+ *  5) 取消:POST /api/v1/cli/device-authorizations/{deviceId}/cancel { deviceSecret }
  *
  * 关键:未授权时 controlKey 是 JSON null。必须显式判 null,否则会把字符串 "null"
  * 当成已登录 —— 这正是上一版误报「已登录」的根因。
@@ -27,7 +34,10 @@ import kotlinx.serialization.json.putJsonObject
 object OpenDesignDeviceAuth {
 
     const val ORIGIN = "https://amr-api.open-design.ai"
-    private const val CLI_VERSION = "0.1.10"
+    private const val COMPLETE_ATTEMPTS = 2
+    private const val COMPLETE_RETRY_DELAY_MS = 700L
+    /** 与官方 CLI 版本对齐(登录响应里会回显,服务端按此判定客户端代次)。 */
+    private const val CLI_VERSION = "0.1.13"
 
     data class DeviceAuthorization(
         val deviceId: String,
@@ -40,7 +50,9 @@ object OpenDesignDeviceAuth {
 
     sealed interface PollResult {
         data object Pending : PollResult
-        data class Approved(val controlKey: String, val email: String) : PollResult
+
+        /** 授权通过:controlKeyId 是这次登录的「吊销身份」,官方 CLI 缺它会拒绝保存凭据。 */
+        data class Approved(val controlKey: String, val email: String, val controlKeyId: String) : PollResult
         data class Failed(val message: String) : PollResult
     }
 
@@ -98,12 +110,34 @@ object OpenDesignDeviceAuth {
         val controlKey = root["controlKey"].asTextOrEmpty()
         if (controlKey.isNotEmpty()) {
             val email = ((root["user"] as? JsonObject)?.get("email"))?.asTextOrEmpty().orEmpty()
-            return PollResult.Approved(controlKey, email)
+            val controlKeyId = root["controlKeyId"].asTextOrEmpty()
+            return PollResult.Approved(controlKey, email, controlKeyId)
         }
         return when (status) {
             "denied", "expired", "cancelled", "canceled" -> PollResult.Failed("授权被取消或已过期")
             else -> PollResult.Pending
         }
+    }
+
+    /**
+     * 收尾这次设备授权:POST .../complete { deviceSecret }。
+     *
+     * 官方 CLI 拿到 controlKey 之后必做这一步(内部步骤名 complete_receipt,
+     * 失败文案是 confirm saved credentials)。漏掉它,设备授权会一直停在 approved,
+     * 等本次会话的 expiresAt(实测 10 分钟)过去,controlKey 一起被作废 ——
+     * 所以「拿到 key + 打得通接口」并不等于「登录完成」,这里必须单独确认。
+     *
+     * 与 CLI 一致:失败重试一次;仍失败就返回 false,由调用方按登录失败处理。
+     */
+    suspend fun complete(http: NetworkClient, deviceId: String, deviceSecret: String): Boolean {
+        val body = buildJsonObject { put("deviceSecret", deviceSecret) }.toString()
+        val url = ORIGIN + "/api/v1/cli/device-authorizations/" + deviceId + "/complete"
+        repeat(COMPLETE_ATTEMPTS) { attempt ->
+            val result = runCatching { http.post(url, mapOf("Content-Type" to "application/json"), body) }.getOrNull()
+            if (result != null && result.ok) return true
+            if (attempt < COMPLETE_ATTEMPTS - 1) delay(COMPLETE_RETRY_DELAY_MS)
+        }
+        return false
     }
 
     /** 取消本次授权(关闭弹窗时调用,避免服务端留下悬挂设备)。 */

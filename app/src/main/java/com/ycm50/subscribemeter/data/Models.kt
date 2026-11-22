@@ -48,6 +48,8 @@ data class ProviderConfig(
     val plan: String = "goat",
     // OpenDesign
     val workspaceId: String = "",
+    /** Vela 登录态的吊销身份(controlKeyId):官方 CLI 登录响应里必带,登出/吊销要用。 */
+    val openDesignControlKeyId: String = "",
     /** 总额(美元):填了就把 credits 按同汇率折算成 USD 显示;0 = 原样显示 credits。 */
     val openDesignUsdPool: Double = 0.0,
     /** 上面这个「总额」对应哪个窗口:「7d」或「5h」;汇率由该窗口的 limitCredits ÷ 总额 推出。 */
